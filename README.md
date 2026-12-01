@@ -151,7 +151,9 @@ flowchart LR
   piezas y maneja el arranque y el apagado.
 - **Más robusto:** protocolo con tiempo máximo y esquema por acción, errores con código
   (`protocolo`, `base_datos`, `autenticacion`, `interno`), reconexión a Redis, apagado ordenado
-  con SIGINT/SIGTERM y encolado que no frena el event loop si Redis no contesta.
+  con SIGINT/SIGTERM y encolado que no frena el event loop si Redis no contesta. El thread que
+  encola usa timeouts propios, así el apagado puede esperarlo y no queda colgado (ver
+  [Decisiones de diseño](#decisiones-de-diseño)).
 
 ### Resultados
 
@@ -171,6 +173,7 @@ contenedor.
 | SMTP cortado 12 s / 60 s | llegan 10 de 10 en los dos casos |
 | MariaDB apagada mientras el worker procesa un aviso | reintenta (2, 4, 7 s…) y lo guarda una vez cuando vuelve |
 | Redis apagado con el servidor andando | las sucursales siguen recibiendo respuesta (3 ms) y la 🔔 vuelve sola cuando vuelve Redis |
+| SIGTERM al servidor con Redis que no contesta y 3 avisos en la fila | termina en 6 s con código 0, y los avisos que no salieron quedan en el log (antes seguía vivo más de 60 s) |
 
 ## Protocolo
 
@@ -233,10 +236,17 @@ Cada mensaje es un JSON precedido por 4 bytes con su largo (big-endian), hasta 1
   dos veces es el mismo mensaje y el cliente de correo puede descartar la copia. Se anota
   después de mandar y no antes: al revés, un worker que muere en el medio perdería el mail, y
   para una alerta de vencimiento es preferible un duplicado a una pérdida.
-- **Encolar desde un thread.** `.delay()` es bloqueante y con Redis caído tarda segundos. Se
-  encola desde un único thread (mantiene el orden de los avisos), con `ignore_result=True` (sin
-  eso Celery se suscribe al *result backend* y tardaba ~19 s en fallar) y un tiempo máximo de
-  5 s.
+- **Encolar desde un thread, con timeouts propios.** `.delay()` es bloqueante y con Redis caído
+  tarda segundos. Se encola desde un único thread (mantiene el orden de los avisos), con
+  `ignore_result=True` (sin eso Celery se suscribe al *result backend* y tardaba ~19 s en
+  fallar). El límite de tiempo está en la conexión del thread (timeouts de socket de 2 s, un
+  reintento) y no en la espera: un thread no se puede cortar desde afuera, y Python lo espera
+  antes de terminar el proceso. Con un `wait_for` en la espera, si Redis dejaba de contestar el
+  servidor seguía vivo después de apagarse, y el aviso que figuraba como fallido salía igual
+  cuando Redis volvía. Al apagar, `cerrar()` espera hasta 5 s a que salgan los avisos de la fila,
+  descarta los que no empezaron (cada uno queda en el log) y espera al thread. Un timeout no dice
+  si Redis recibió el pedido: es la misma falta de atomicidad que en los mails, y como
+  `notificar_evento` es idempotente, un aviso que llega dos veces no se duplica.
 - **Apagado ordenado.** SIGINT y SIGTERM disparan el apagado de afuera hacia adentro: se deja de
   aceptar conexiones, se avisa a cada sucursal, se cierran la suscripción a Redis y el socket del
   monitor, y al final la cola de encolado y el pool de procesos. Cada paso tiene un tiempo
@@ -285,7 +295,8 @@ pytest -m "not integracion" # solo los que no necesitan nada levantado
 
 - **Unitarios:** framing y sus errores (mensajes pegados, JSON roto, mensaje a medias, largo
   máximo), esquemas por acción, sesiones y la cola de encolado (que no frene el event loop,
-  que respete el orden y el tiempo máximo).
+  que respete el orden, que use timeouts y que al cerrar espere al thread y descarte lo que no
+  salió).
 - **Integración** (con el compose levantado; si MariaDB o Redis no están, se saltean): las
   tareas de Celery contra la base real (reintento sin duplicar avisos, una alerta por día, baja
   y aviso en la misma transacción) y el servidor real levantado en el puerto 8899: login,

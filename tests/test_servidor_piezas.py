@@ -66,7 +66,20 @@ def test_encola_sin_pedir_resultado():
         assert tarea.recibidas == [(7, "lote_creado")]
         # Sin ignore_result, Celery se suscribe al result backend y con Redis
         # caído tarda ~19 s en fallar
-        assert tarea.opciones == [{"ignore_result": True}]
+        assert tarea.opciones[0]["ignore_result"] is True
+        await cola.cerrar(1)
+    asyncio.run(caso())
+
+
+def test_la_conexion_tiene_timeouts():
+    # Sin timeouts, con Redis que no contesta el envío no termina nunca y el
+    # proceso no puede salir (Python espera al thread)
+    async def caso():
+        cola, tarea = ColaTareas(), TareaFalsa()
+        await cola.encolar(tarea)
+        opciones = tarea.opciones[0]["connection"].transport_options
+        assert opciones["socket_timeout"] == tareas.TIMEOUT_SOCKET
+        assert opciones["socket_connect_timeout"] == tareas.TIMEOUT_SOCKET
         await cola.cerrar(1)
     asyncio.run(caso())
 
@@ -79,16 +92,23 @@ def test_si_falla_devuelve_false():
     asyncio.run(caso())
 
 
-def test_si_redis_no_contesta_se_corta_por_tiempo(monkeypatch):
-    monkeypatch.setattr(tareas, "TIEMPO_MAXIMO_ENCOLAR", 0.1)
+def test_cerrar_espera_al_thread_y_descarta_lo_que_no_salio(monkeypatch, caplog):
+    monkeypatch.setattr(tareas.logger, "propagate", True)  # para que lo vea caplog
 
     async def caso():
-        cola = ColaTareas()
-        inicio = time.monotonic()
-        assert not await cola.encolar(TareaFalsa(demora=1))
-        assert time.monotonic() - inicio < 0.5
-        await cola.cerrar(0)
+        cola, tarea = ColaTareas(), TareaFalsa(demora=0.3)
+        for i in range(5):
+            cola.encolar_sin_esperar(tarea, i)
+        await asyncio.sleep(0.05)  # el primero ya se está mandando
+        await cola.cerrar(0.1)
+        # El que estaba en curso terminó; los otros cuatro no se mandaron
+        # ni se van a mandar después
+        assert tarea.recibidas == [(0,)]
+        assert not any(h.name.startswith("encolar") for h in threading.enumerate())
     asyncio.run(caso())
+    descartados = {r.message for r in caplog.records if "No se llegó a encolar" in r.message}
+    assert descartados == {f"No se llegó a encolar tarea_falsa({i},): el servidor se apagó"
+                           for i in range(1, 5)}
 
 
 def test_encolar_no_frena_el_event_loop():
