@@ -165,21 +165,54 @@ def verificar_sucursal(supermercado_id: int):
 # jitter la espera es al azar entre 0 y 5, 10, 20, 30… s: con pocos reintentos
 # se pueden gastar todos en un par de segundos (con 3, un corte de 12 s del
 # SMTP perdía mails). Con 10 aguanta un corte de un par de minutos.
-@app.task(bind=True, autoretry_for=(OSError,), retry_backoff=5, retry_backoff_max=30,
-          retry_jitter=True, max_retries=10)
+@app.task(bind=True, autoretry_for=(OSError, *ERRORES_TRANSITORIOS), retry_backoff=5,
+          retry_backoff_max=30, retry_jitter=True, max_retries=10)
 def enviar_mail_alertas(self, destinatario: str, sucursal: str, avisos: list[str]):
-    """Le manda al encargado de la sucursal un resumen con los avisos nuevos."""
-    msg = EmailMessage()
-    msg["From"] = MAIL_REMITENTE
-    msg["To"] = destinatario
-    msg["Subject"] = f"FreshNotify · {sucursal}: {len(avisos)} lote(s) para revisar"
-    msg.set_content(
-        f"Hola, estos son los avisos nuevos de {sucursal}:\n\n"
-        + "\n".join(f"  {a}" for a in avisos)
-        + "\n\nEl detalle está en el historial de notificaciones de la sucursal.\n"
-    )
-    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as smtp:
-        smtp.send_message(msg)
+    """Le manda al encargado de la sucursal un resumen con los avisos nuevos.
+
+    Mandar el mail y confirmarle la tarea a Redis (acks_late) no son una
+    transacción: si el worker muere entre una cosa y la otra, Redis le da la
+    tarea a otro worker y el mail sale dos veces. Un mail mandado no se puede
+    deshacer, así que "exactamente una vez" no se puede garantizar. Lo que se
+    hace es achicar ese hueco:
+    - Cada mail que sale se anota en la base con el id de la tarea, que es el
+      mismo en los reintentos y cuando Redis la vuelve a entregar. Antes de
+      mandar se revisa: si ya salió, no se repite. El hueco queda en lo que
+      tarda ese INSERT después de que el SMTP aceptó el mail.
+    - El Message-ID también sale del id de la tarea: si igual sale dos veces
+      (o el SMTP lo aceptó pero la respuesta no llegó y se reintenta), es el
+      mismo mensaje y el cliente de correo puede descartar la copia.
+    Se anota después de mandar y no antes: anotarlo y morirse antes de
+    mandar perdería el mail. Entre perder un aviso de vencimiento y mandarlo
+    dos veces, es mejor lo segundo (al menos una vez).
+    """
+    tarea_id = self.request.id
+    conn = get_sync_connection()
+    try:
+        if repo.mail_ya_enviado(conn, tarea_id):
+            logger.info(f"[enviar_mail] {sucursal}: ya se había mandado (tarea {tarea_id}), no se repite")
+            return {"worker": self.request.hostname, "repetido": True}
+
+        msg = EmailMessage()
+        msg["From"] = MAIL_REMITENTE
+        msg["To"] = destinatario
+        msg["Subject"] = f"FreshNotify · {sucursal}: {len(avisos)} lote(s) para revisar"
+        msg["Message-ID"] = f"<{tarea_id}@freshnotify>"
+        msg.set_content(
+            f"Hola, estos son los avisos nuevos de {sucursal}:\n\n"
+            + "\n".join(f"  {a}" for a in avisos)
+            + "\n\nEl detalle está en el historial de notificaciones de la sucursal.\n"
+        )
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as smtp:
+            smtp.send_message(msg)
+
+        try:
+            repo.registrar_mail_enviado(conn, tarea_id, destinatario)
+        except ERRORES_TRANSITORIOS as e:
+            # El mail ya salió: si la tarea se reintentara, saldría de nuevo
+            logger.error(f"[enviar_mail] {sucursal}: se mandó pero no se pudo anotar ({e})")
+    finally:
+        conn.close()
 
     logger.info(f"[enviar_mail] {sucursal} → {destinatario} ({len(avisos)} avisos)")
     # Quién lo mandó, para ver cómo se reparten los mails entre los workers
@@ -193,6 +226,7 @@ def limpiar_notificaciones_antiguas():
     conn = get_sync_connection()
     try:
         borradas = repo.limpiar_notificaciones_antiguas(conn, NOTIFICATION_RETENTION_DAYS)
+        repo.limpiar_mails_enviados(conn, NOTIFICATION_RETENTION_DAYS)
         logger.info(f"[limpiar_notificaciones] {borradas} notificaciones antiguas borradas")
         return {"borradas": borradas}
     finally:

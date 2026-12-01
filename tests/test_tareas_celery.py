@@ -131,3 +131,66 @@ def test_baja_y_aviso_van_juntos(sql, sucursal):
     # Otra pasada no repite nada
     assert tasks.verificar_sucursal.apply(args=(sucursal,)).result["bajas_automaticas"] == 0
     assert len(avisos(sql, sucursal, "lote_vencido")) == 1
+
+
+# --- Mails ---
+
+class SMTPFalso:
+    """Imita smtplib.SMTP: guarda lo que se manda. Con fallas=N, los primeros
+    N envíos fallan como si el servidor de correo estuviera caído."""
+    enviados, fallas = [], 0
+
+    def __init__(self, *args, **kwargs):
+        if SMTPFalso.fallas:
+            SMTPFalso.fallas -= 1
+            raise ConnectionRefusedError("SMTP caído (simulado)")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def send_message(self, msg):
+        SMTPFalso.enviados.append(msg)
+
+
+@pytest.fixture
+def mail(sql):
+    """Id de tarea para el mail; deja el SMTP falso limpio y borra el registro al final."""
+    SMTPFalso.enviados, SMTPFalso.fallas = [], 0
+    tarea_id = str(uuid.uuid4())
+    with mock.patch.object(tasks.smtplib, "SMTP", SMTPFalso), \
+         mock.patch.object(tasks.enviar_mail_alertas, "retry_backoff", False):
+        yield tarea_id
+    sql("DELETE FROM mails_enviados WHERE tarea_id = %s", (tarea_id,))
+
+
+def mandar(tarea_id):
+    return tasks.enviar_mail_alertas.apply(
+        args=("encargado@prueba.test", NOMBRE, ["⚠ El lote X vence en 2 día(s)."]),
+        task_id=tarea_id)
+
+
+def test_mail_no_se_repite_si_la_tarea_vuelve(sql, mail):
+    # Lo que pasa si el worker muere después de mandar y antes del ack:
+    # Redis le da la misma tarea (mismo id) a otro worker
+    assert mandar(mail).successful()
+    assert mandar(mail).result["repetido"] is True
+    assert len(SMTPFalso.enviados) == 1
+    assert SMTPFalso.enviados[0]["Message-ID"] == f"<{mail}@freshnotify>"
+    assert sql("SELECT COUNT(*) FROM mails_enviados WHERE tarea_id = %s", (mail,))[0][0] == 1
+
+
+def test_si_falla_el_smtp_se_reintenta_y_sale_una_vez(mail):
+    SMTPFalso.fallas = 2
+    assert mandar(mail).successful()
+    assert len(SMTPFalso.enviados) == 1
+
+
+def test_si_no_se_puede_anotar_no_se_reintenta(mail):
+    # El mail ya salió: reintentar la tarea lo mandaría otra vez
+    falla = pymysql.err.OperationalError(2013, "Lost connection (simulado)")
+    with mock.patch.object(tasks.repo, "registrar_mail_enviado", side_effect=falla):
+        assert mandar(mail).successful()
+    assert len(SMTPFalso.enviados) == 1

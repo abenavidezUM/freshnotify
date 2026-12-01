@@ -137,3 +137,29 @@ def limpiar_notificaciones_antiguas(conn, dias_retencion: int) -> int:
             (dias_retencion,),
         )
         return cur.rowcount
+
+
+def mail_ya_enviado(conn, tarea_id: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM mails_enviados WHERE tarea_id = %s", (tarea_id,))
+        return cur.fetchone() is not None
+
+
+def registrar_mail_enviado(conn, tarea_id: str, destinatario: str) -> None:
+    # IGNORE: si dos entregas de la misma tarea llegaran a mandarlo, la
+    # segunda no tiene por qué fallar al anotarlo
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT IGNORE INTO mails_enviados (tarea_id, destinatario) VALUES (%s, %s)",
+            (tarea_id, destinatario),
+        )
+
+
+def limpiar_mails_enviados(conn, dias_retencion: int) -> int:
+    """Una tarea no vuelve después de unos minutos, así que el registro viejo ya no sirve."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM mails_enviados WHERE enviado_en < DATE_SUB(NOW(), INTERVAL %s DAY)",
+            (dias_retencion,),
+        )
+        return cur.rowcount

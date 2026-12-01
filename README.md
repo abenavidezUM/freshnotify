@@ -140,7 +140,10 @@ flowchart LR
 - **Tareas que se pueden repetir.** Con varios workers dos pueden revisar la misma sucursal a
   la vez, y con `acks_late` una tarea de un worker que se cae la vuelve a hacer otro. Para que
   eso no duplique avisos: un `UNIQUE (supermercado_id, clave)` en notificaciones, bajas con
-  `UPDATE … AND activo = TRUE` y la baja y su aviso en una misma transacción.
+  `UPDATE … AND activo = TRUE` y la baja y su aviso en una misma transacción. Los mails son la
+  excepción: mandar y confirmar la tarea no son atómicos, así que la entrega es *al menos una
+  vez*, con un registro de mails enviados y un Message-ID fijo para achicar el caso del
+  duplicado (ver [Decisiones de diseño](#decisiones-de-diseño)).
 - **Reintentos** ante MariaDB o Redis caídos (backoff exponencial con jitter, distinto según
   la tarea) y ante el SMTP caído en los mails.
 - **El servidor se separó en módulos** (antes `server.py` hacía todo): sesiones, atención de
@@ -221,6 +224,15 @@ Cada mensaje es un JSON precedido por 4 bytes con su largo (big-endian), hasta 1
 - **Primero se guarda el aviso, después se publica.** Pub/sub no guarda mensajes: si la sucursal
   no está conectada se pierde la 🔔, pero no el aviso, que queda en su historial. Por eso alcanza
   con pub/sub y no hace falta una cola por sucursal.
+- **Mails: al menos una vez.** Que el SMTP acepte un mail y que el worker confirme la tarea en
+  Redis no forman una transacción: si el worker muere entre las dos cosas, `acks_late` hace que
+  otro repita la tarea, y un mail mandado no se puede deshacer. Exactamente una vez no se puede
+  garantizar, así que se achica la ventana del duplicado. Cada mail enviado se anota en
+  `mails_enviados` con el id de la tarea, que es el mismo en los reintentos y en una nueva
+  entrega, y antes de mandar se consulta. El Message-ID sale del mismo id, así que si igual sale
+  dos veces es el mismo mensaje y el cliente de correo puede descartar la copia. Se anota
+  después de mandar y no antes: al revés, un worker que muere en el medio perdería el mail, y
+  para una alerta de vencimiento es preferible un duplicado a una pérdida.
 - **Encolar desde un thread.** `.delay()` es bloqueante y con Redis caído tarda segundos. Se
   encola desde un único thread (mantiene el orden de los avisos), con `ignore_result=True` (sin
   eso Celery se suscribe al *result backend* y tardaba ~19 s en fallar) y un tiempo máximo de

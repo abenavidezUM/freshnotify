@@ -11,3 +11,10 @@ ALTER TABLE notificaciones
 ALTER TABLE supermercados ADD COLUMN IF NOT EXISTS email VARCHAR(150) DEFAULT NULL AFTER umbral_dias;
 UPDATE supermercados SET email = 'encargado@supervea-centro.test'  WHERE id = 1 AND email IS NULL;
 UPDATE supermercados SET email = 'encargado@atomo-guaymallen.test' WHERE id = 2 AND email IS NULL;
+
+-- Mails que ya salieron (para no repetirlos si la tarea vuelve)
+CREATE TABLE IF NOT EXISTS mails_enviados (
+    tarea_id     VARCHAR(64) PRIMARY KEY,
+    destinatario VARCHAR(150) NOT NULL,
+    enviado_en   DATETIME DEFAULT CURRENT_TIMESTAMP
+);

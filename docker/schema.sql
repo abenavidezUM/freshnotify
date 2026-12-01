@@ -60,6 +60,16 @@ CREATE TABLE IF NOT EXISTS notificaciones (
 );
 
 -- -----------------------------------------------------------------------------
+-- mails_enviados: los mails que ya salieron, por id de la tarea de Celery.
+-- Si la tarea se reintenta o Redis la vuelve a entregar, no se manda de nuevo.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS mails_enviados (
+    tarea_id     VARCHAR(64) PRIMARY KEY,
+    destinatario VARCHAR(150) NOT NULL,
+    enviado_en   DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- -----------------------------------------------------------------------------
 -- Datos de prueba. Las fechas son relativas a CURDATE(), así siempre hay
 -- lotes por vencer sin importar el día.
 -- -----------------------------------------------------------------------------
