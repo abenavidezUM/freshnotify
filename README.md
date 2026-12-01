@@ -192,6 +192,46 @@ Cada mensaje es un JSON precedido por 4 bytes con su largo (big-endian), hasta 1
 | `autenticacion` | el pool de procesos falló al verificar | se rechaza el login, se puede reintentar |
 | `interno` | cualquier otro error (el detalle queda en el log, no se manda) | sí |
 
+## Decisiones de diseño
+
+- **AsyncIO con un solo event loop.** El trabajo del servidor es casi todo espera (socket,
+  MariaDB, Redis), y una corrutina esperando no ocupa un thread: mantener muchas sucursales
+  conectadas para recibir avisos es barato. Un thread o un proceso por cliente costaría más por
+  conexión y obligaría a sincronizar el estado compartido. A cambio, nada puede bloquear el loop:
+  la base va con `aiomysql`, bcrypt a un pool de procesos y el encolado en Celery a un thread.
+  Las sesiones son un diccionario que solo toca el loop, sin `await` entre leer y escribir, así
+  que dos logins de la misma sucursal no pueden pisarse.
+- **Administración por socket Unix, sin contraseña.** El permiso de administrador lo da el canal,
+  no un dato que manda el cliente: las acciones del monitor solo existen en el socket Unix, y una
+  sucursal que las pida por TCP recibe "acción no reconocida". El acceso lo controla el sistema
+  operativo con los permisos del archivo (el mismo modelo que `/var/run/docker.sock`). En Compose
+  el socket vive en un volumen que solo montan el servidor y el monitor.
+- **bcrypt en un pool de procesos.** bcrypt es lento a propósito (~0,2 s de CPU por login), y en
+  el loop frenaría a todas las sucursales. Esta librería suelta el GIL, así que con threads
+  también se paralelizaría (se midió); los procesos se eligieron porque sirven para cualquier
+  trabajo de CPU y aíslan al servidor: si un proceso del pool muere, se contesta un error y se
+  arma un pool nuevo. Un `BoundedSemaphore` limita los logins simultáneos y los contadores son
+  `Value` con lock, porque `+=` no es atómico entre procesos. No va por Celery porque el login
+  necesita la respuesta en el momento.
+- **Qué va directo a la base y qué por Celery.** Si el cliente necesita el resultado para su
+  respuesta (alta de un lote con código repetido, un lote que no existe), va directo. Lo que
+  puede pasar después o no lo dispara ningún cliente (avisos, revisión de vencimientos, mails,
+  limpieza) va por Celery. El servidor y los workers nunca se hablan: si los workers se caen, el
+  CRUD sigue andando y las tareas esperan en la cola.
+- **Primero se guarda el aviso, después se publica.** Pub/sub no guarda mensajes: si la sucursal
+  no está conectada se pierde la 🔔, pero no el aviso, que queda en su historial. Por eso alcanza
+  con pub/sub y no hace falta una cola por sucursal.
+- **Encolar desde un thread.** `.delay()` es bloqueante y con Redis caído tarda segundos. Se
+  encola desde un único thread (mantiene el orden de los avisos), con `ignore_result=True` (sin
+  eso Celery se suscribe al *result backend* y tardaba ~19 s en fallar) y un tiempo máximo de
+  5 s.
+- **Apagado ordenado.** SIGINT y SIGTERM disparan el apagado de afuera hacia adentro: se deja de
+  aceptar conexiones, se avisa a cada sucursal, se cierran la suscripción a Redis y el socket del
+  monitor, y al final la cola de encolado y el pool de procesos. Cada paso tiene un tiempo
+  máximo, y Compose da 30 s (`stop_grace_period`) antes de un SIGKILL.
+- **MariaDB y Redis.** Los datos son relacionales y la idempotencia se apoya en `UNIQUE` y
+  transacciones. Redis cumple dos roles con un solo servicio: broker de Celery y canal pub/sub.
+
 ## Cómo correr
 
 Requisito: Docker.
