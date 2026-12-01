@@ -75,40 +75,43 @@ llega al socket Unix del servidor a través de un volumen compartido.
 
 ```mermaid
 flowchart LR
-    subgraph Sucursales
+    subgraph Sucursales[Sucursales · contenedor o cualquier máquina]
         A[Supermercado A<br/>cliente CLI]
         B[Supermercado B<br/>cliente CLI]
         N[… N sucursales]
     end
-    M[Monitor<br/>CLI local]
 
-    subgraph S[Servidor central · AsyncIO, un event loop]
-        CL[clientes.py<br/>login + CRUD]
-        SE[sesiones.py]
-        AD[comandos_admin.py<br/>UDS]
-        NO[notificaciones.py<br/>pub/sub con reconexión]
-        CT[tareas.py<br/>encola sin frenar el loop]
+    subgraph Compose[Docker Compose]
+        M[monitor<br/>contenedor interactivo]
+
+        subgraph S[server · AsyncIO, un event loop]
+            CL[clientes.py<br/>login + CRUD]
+            SE[sesiones.py]
+            AD[comandos_admin.py<br/>UDS]
+            NO[notificaciones.py<br/>pub/sub con reconexión]
+            CT[tareas.py<br/>encola sin frenar el loop]
+        end
+        P[Pool de autenticación<br/>ProcessPoolExecutor · bcrypt]
+
+        subgraph R[Redis]
+            QN[[cola notificaciones]]
+            QM[[cola mails]]
+            PS{{canal pub/sub}}
+        end
+
+        subgraph W[workers y mail]
+            WN[worker-notif<br/>verificar_sucursal<br/>notificar_evento]
+            WM1[worker-mail 1]
+            WM2[worker-mail …N]
+            BT[beat]
+            TP[Toxiproxy<br/>+150 ms por respuesta]
+            MP[Mailpit<br/>SMTP de desarrollo]
+        end
+        DB[(MariaDB)]
     end
-    P[Pool de autenticación<br/>ProcessPoolExecutor · bcrypt]
 
-    subgraph R[Redis]
-        QN[[cola notificaciones]]
-        QM[[cola mails]]
-        PS{{canal pub/sub}}
-    end
-
-    subgraph Docker[workers y mail]
-        WN[worker-notif<br/>verificar_sucursal<br/>notificar_evento]
-        WM1[worker-mail 1]
-        WM2[worker-mail …N]
-        BT[beat]
-        TP[Toxiproxy<br/>+150 ms por respuesta]
-        MP[Mailpit<br/>SMTP de desarrollo]
-    end
-    DB[(MariaDB)]
-
-    A & B & N -- TCP --> CL
-    M -- UDS --> AD
+    A & B & N -- "TCP :8888" --> CL
+    M -- UDS por volumen compartido --> AD
     CL --> SE
     NO --> SE
     CL -- run_in_executor --> P
@@ -270,8 +273,24 @@ docker compose run --rm client
 docker compose run --rm monitor
 ```
 
-- El servidor también escucha en `localhost:8888`, así que se le puede conectar un cliente
-  que corra fuera de Docker (`python -m src.client.client`, con Python 3.11+ y
+Puertos que publica el compose:
+
+| Puerto | Servicio | Desde dónde | Para qué |
+|---|---|---|---|
+| 8888 | servidor | todas las interfaces | las sucursales (TCP) |
+| 3307 | MariaDB | solo `127.0.0.1` | desarrollo y tests desde la máquina |
+| 6379 | Redis | solo `127.0.0.1` | desarrollo y tests desde la máquina |
+| 8025 | Mailpit (web) | solo `127.0.0.1` | ver los mails enviados |
+| 1025 | Mailpit (SMTP) | solo `127.0.0.1` | workers que corren fuera de Docker |
+| 8474 | Toxiproxy (API) | solo `127.0.0.1` | cambiar la demora del SMTP o cortarlo |
+
+Solo el 8888 queda abierto a la red. Redis no tiene contraseña, y desde él se pueden encolar
+tareas o publicar avisos: si se pudiera llegar desde afuera, se saltearían el servidor y el
+monitor. El monitor no usa ningún puerto: habla con el servidor por el socket Unix, a través de
+un volumen que solo comparten esos dos contenedores.
+
+- Se le puede conectar al servidor un cliente que corra fuera de Docker, en la misma máquina o
+  en otra (`python -m src.client.client --host <ip>`, con Python 3.11+ y
   `pip install -r requirements.txt`).
 - Para escalar los workers de mail: `docker compose up -d --scale worker-mail=N`.
 - Los mails enviados se ven en la interfaz de Mailpit (http://localhost:8025).

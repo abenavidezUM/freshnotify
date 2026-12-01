@@ -6,6 +6,13 @@
 #   docker compose up -d --scale worker-mail=3    con 3 contenedores mandando mails
 #   docker compose run --rm client                una sucursal (cada run es otra)
 #   docker compose run --rm monitor               el monitor administrativo
+#
+# Puertos: el único abierto a la red es el 8888, que es por donde entran las
+# sucursales. Los demás (base, Redis, mail, Toxiproxy) quedan en 127.0.0.1:
+# sirven para desarrollar y correr los tests desde la máquina, y no tienen que
+# ser accesibles desde afuera. Redis no tiene contraseña, y desde él se pueden
+# encolar tareas o publicar avisos falsos: abierto a la red, cualquiera
+# saltearía al servidor y al monitor.
 
 # Lo que comparten el servidor, los workers y beat: la imagen de la app y cómo
 # llegar a los otros servicios (dentro de la red del compose, por nombre).
@@ -40,7 +47,7 @@ services:
     <<: *app
     command: python -m src.server.server
     ports:
-      - "${SERVER_PORT:-8888}:8888"
+      - "${SERVER_PORT:-8888}:8888"   # todas las interfaces: las sucursales vienen de otras máquinas
     volumes:
       - monitor_sock:/run/freshnotify
     # docker stop manda SIGTERM y el servidor hace el apagado ordenado (cada
@@ -92,7 +99,7 @@ services:
       MYSQL_PASSWORD: ${DB_PASSWORD:-fresh_pass}
     ports:
       # 3307 en el host para no chocar con un MySQL/MariaDB local en 3306
-      - "${DB_PORT:-3307}:3306"
+      - "127.0.0.1:${DB_PORT:-3307}:3306"
     volumes:
       - fresh_db_data:/var/lib/mysql
       # Se ejecuta solo la primera vez (con el volumen vacío)
@@ -109,7 +116,7 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -149,8 +156,8 @@ services:
     image: axllent/mailpit
     restart: unless-stopped
     ports:
-      - "8025:8025"   # web
-      - "1025:1025"   # SMTP, para los workers que corren en la máquina
+      - "127.0.0.1:8025:8025"   # web
+      - "127.0.0.1:1025:1025"   # SMTP, para los workers que corren en la máquina
 
   # Proxy entre los workers y Mailpit. Mailpit está al lado y contesta en
   # milisegundos; un proveedor real (Gmail, SendGrid) tarda bastante más.
@@ -162,7 +169,7 @@ services:
     volumes:
       - ./docker/toxiproxy.json:/config/toxiproxy.json:ro
     ports:
-      - "8474:8474"
+      - "127.0.0.1:8474:8474"
     depends_on:
       - mailpit
     healthcheck:
