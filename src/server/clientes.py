@@ -17,10 +17,10 @@ logger = obtener_logger("servidor")
 
 class AtencionClientes:
 
-    def __init__(self, sesiones, pool_auth, notificaciones):
+    def __init__(self, sesiones, pool_auth, relay):
         self.sesiones = sesiones
         self.pool_auth = pool_auth
-        self.notificaciones = notificaciones
+        self.relay = relay
 
     async def realizar_handshake(self, conn, reader, writer, direccion) -> dict | None:
         """Login de la sucursal con nombre y contraseña. El hash se verifica en
@@ -46,46 +46,31 @@ class AtencionClientes:
 
     async def despachar_accion(self, conn, supermercado_id: int, mensaje: dict) -> dict:
         """Ejecuta la acción pedida sobre los lotes de la sucursal de la sesión.
-        Después de un alta, modificación o baja se encola la notificación,
-        que es casi instantáneo: el cliente no espera al worker."""
+        Un alta, modificación o baja deja su aviso en el outbox; después de
+        confirmarla se despierta al relay, que lo encola. El cliente no
+        espera ni a Redis ni al worker."""
         accion = mensaje.get("accion", "")
 
-        if accion == "crear_lote":
-            resultado = await lotes.crear(
-                conn, supermercado_id,
-                mensaje.get("codigo"), mensaje.get("producto"),
-                mensaje.get("categoria"), mensaje.get("cantidad"),
-                mensaje.get("fecha_vencimiento"),
-            )
-            if resultado["ok"]:
-                self.notificaciones.encolar(
-                    supermercado_id, "lote_creado",
-                    f"Alta: lote {mensaje.get('codigo')} ({mensaje.get('producto')}) ingresó al inventario.",
+        if accion in ("crear_lote", "actualizar_lote", "eliminar_lote"):
+            if accion == "crear_lote":
+                resultado = await lotes.crear(
+                    conn, supermercado_id,
+                    mensaje.get("codigo"), mensaje.get("producto"),
+                    mensaje.get("categoria"), mensaje.get("cantidad"),
+                    mensaje.get("fecha_vencimiento"),
                 )
-            return resultado
-
-        if accion == "actualizar_lote":
-            resultado = await lotes.actualizar(
-                conn, supermercado_id, mensaje.get("codigo"),
-                producto=mensaje.get("producto"),
-                categoria=mensaje.get("categoria"),
-                cantidad=mensaje.get("cantidad"),
-                fecha_vencimiento=mensaje.get("fecha_vencimiento"),
-            )
-            if resultado["ok"]:
-                self.notificaciones.encolar(
-                    supermercado_id, "lote_actualizado",
-                    f"Modificación: lote {mensaje.get('codigo')} actualizado.",
+            elif accion == "actualizar_lote":
+                resultado = await lotes.actualizar(
+                    conn, supermercado_id, mensaje.get("codigo"),
+                    producto=mensaje.get("producto"),
+                    categoria=mensaje.get("categoria"),
+                    cantidad=mensaje.get("cantidad"),
+                    fecha_vencimiento=mensaje.get("fecha_vencimiento"),
                 )
-            return resultado
-
-        if accion == "eliminar_lote":
-            resultado = await lotes.eliminar(conn, supermercado_id, mensaje.get("codigo"))
+            else:
+                resultado = await lotes.eliminar(conn, supermercado_id, mensaje.get("codigo"))
             if resultado["ok"]:
-                self.notificaciones.encolar(
-                    supermercado_id, "lote_eliminado",
-                    f"Baja manual: lote {mensaje.get('codigo')} salió del inventario.",
-                )
+                self.relay.despertar()
             return resultado
 
         if accion == "listar_lotes":

@@ -5,6 +5,8 @@ no tienen event loop. Las reglas de la revisión (qué se avisa, qué va en
 una misma transacción) están en src/servicios/vencimientos.py.
 """
 
+import json
+
 import pymysql.cursors
 import pymysql.err
 
@@ -36,7 +38,7 @@ def lotes_por_vencer(conn, supermercado_id: int, umbral_dias: int) -> list[dict]
             WHERE supermercado_id = %s AND activo = TRUE
               AND fecha_vencimiento >= CURDATE()
               AND fecha_vencimiento <= DATE_ADD(CURDATE(), INTERVAL %s DAY)
-            ORDER BY fecha_vencimiento
+            ORDER BY fecha_vencimiento, id
             """,
             (supermercado_id, umbral_dias),
         )
@@ -132,6 +134,25 @@ def registrar_mail_enviado(conn, tarea_id: str, destinatario: str) -> None:
             "INSERT IGNORE INTO mails_enviados (tarea_id, destinatario) VALUES (%s, %s)",
             (tarea_id, destinatario),
         )
+
+
+def registrar_evento(conn, supermercado_id: int, tarea: str, argumentos: list) -> None:
+    """Igual que en repositories/outbox.py, para los workers."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO outbox (supermercado_id, tarea, argumentos) VALUES (%s, %s, %s)",
+            (supermercado_id, tarea, json.dumps(argumentos, ensure_ascii=False)),
+        )
+
+
+def limpiar_outbox(conn, dias_retencion: int) -> int:
+    """Borra los eventos que ya se encolaron hace rato. Los pendientes no."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM outbox WHERE enviado_en < DATE_SUB(NOW(), INTERVAL %s DAY)",
+            (dias_retencion,),
+        )
+        return cur.rowcount
 
 
 def limpiar_mails_enviados(conn, dias_retencion: int) -> int:

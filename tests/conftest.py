@@ -68,6 +68,6 @@ def sql(servicios):
 def borrar_sucursal(ejecutar, nombre):
     filas = ejecutar("SELECT id FROM supermercados WHERE nombre = %s", (nombre,))
     if filas:
-        for tabla in ("notificaciones", "lotes"):
+        for tabla in ("notificaciones", "lotes", "outbox"):
             ejecutar(f"DELETE FROM {tabla} WHERE supermercado_id = %s", filas[0])
         ejecutar("DELETE FROM supermercados WHERE id = %s", filas[0])

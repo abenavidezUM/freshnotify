@@ -54,54 +54,42 @@ class ColaTareas:
         self._conexion = app.connection_for_write(transport_options={
             "socket_timeout": TIMEOUT_SOCKET, "socket_connect_timeout": TIMEOUT_SOCKET,
         })
-        self._pendientes: set[asyncio.Task] = set()
 
-    def _enviar(self, tarea, args) -> None:
+    def _enviar(self, tarea, args, task_id) -> None:
         """Corre en el thread."""
-        tarea.apply_async(args, ignore_result=True, connection=self._conexion,
+        tarea.apply_async(args, task_id=task_id, ignore_result=True, connection=self._conexion,
                           retry_policy=REINTENTOS_ENCOLAR)
 
-    async def encolar(self, tarea, *args) -> bool:
+    async def encolar(self, tarea, *args, task_id: str | None = None) -> bool:
         """Encola y espera a que Redis la reciba. False si no se pudo.
+        task_id fija el id de la tarea en Celery (el relay usa el del evento
+        del outbox, así una tarea encolada dos veces es la misma).
         No hace falta un wait_for: el envío ya tiene su propio límite. Antes
         había uno, y cortaba la espera pero no el envío: se logueaba "no se
         pudo encolar" y la tarea salía igual cuando Redis volvía."""
         loop = asyncio.get_running_loop()
         try:
-            await loop.run_in_executor(self._executor, self._enviar, tarea, args)
+            await loop.run_in_executor(self._executor, self._enviar, tarea, args, task_id)
             return True
         except asyncio.CancelledError:
-            # cerrar() la sacó de la fila antes de que llegara a mandarse
-            logger.error(f"No se llegó a encolar {_describir(tarea, args)}: el servidor se apagó")
+            # O cerrar() la sacó de la fila antes de que se mandara, o se
+            # canceló al que esperaba mientras se mandaba (en ese caso pudo
+            # llegar igual). Si venía del outbox, ahí sigue pendiente.
+            logger.error(f"No se confirmó que se encoló {_describir(tarea, args)}: el servidor se apagó")
             raise
         except Exception as e:  # kombu tira distintos errores según dónde falló la conexión
             # Con un timeout no se sabe si llegó: el pedido pudo quedar en el
             # socket y Redis procesarlo al volver (pasa con Redis pausado).
-            # Si llega dos veces no importa, notificar_evento no duplica avisos.
+            # Si llega dos veces no importa: las tareas no repiten avisos ni
+            # mails con el mismo id.
             logger.error(f"No se pudo confirmar que se encoló {_describir(tarea, args)}: {e!r}")
             return False
 
-    def encolar_sin_esperar(self, tarea, *args) -> None:
-        """Para los avisos de los lotes: el cliente no tiene por qué esperar
-        a que Redis conteste. Si falla queda en el log."""
-        t = asyncio.create_task(self.encolar(tarea, *args))
-        # Hay que guardar la referencia: asyncio solo guarda una débil y la
-        # tarea podría desaparecer antes de terminar
-        self._pendientes.add(t)
-        t.add_done_callback(self._pendientes.discard)
-
-    async def cerrar(self, tiempo_maximo: float) -> None:
-        """Cierra el thread. Primero espera, hasta tiempo_maximo, a que salgan
-        los avisos que quedaron en la fila. Los que no llegan se descartan y
-        cada uno queda en el log: el cambio del lote ya está guardado, lo que
-        se pierde es el aviso (la 🔔 y la entrada en el historial)."""
-        pendientes = set(self._pendientes)
-        if pendientes:
-            await asyncio.wait(pendientes, timeout=tiempo_maximo)
-        # cancel_futures saca de la fila lo que no empezó. El envío que está
-        # en curso no se puede cortar, pero termina en unos segundos por los
-        # timeouts. Se lo espera desde otro thread para no frenar el loop.
+    async def cerrar(self) -> None:
+        """Cierra el thread. cancel_futures saca de la fila lo que no empezó
+        (lo que venía del outbox sigue pendiente ahí y sale en el próximo
+        arranque). El envío que está en curso no se puede cortar, pero
+        termina en unos segundos por los timeouts. Se lo espera desde otro
+        thread para no frenar el loop."""
         await asyncio.to_thread(self._executor.shutdown, wait=True, cancel_futures=True)
-        # Los que se sacaron de la fila terminan cancelados (y logueados)
-        await asyncio.gather(*pendientes, return_exceptions=True)
         self._conexion.release()

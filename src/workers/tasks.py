@@ -66,13 +66,15 @@ def _publicar(redis_cli, supermercado_id: int, tipo: str, mensaje: str) -> None:
 
 @app.task(bind=True, **REINTENTOS_LARGOS)
 def notificar_evento(self, supermercado_id: int, tipo: str, mensaje: str):
-    """Aviso de alta/modificación/baja de un lote. El servidor la encola
-    después de cada operación, así el cliente no tiene que esperarla."""
+    """Aviso de alta/modificación/baja de un lote. La encola el relay del
+    servidor desde el outbox, así el cliente no tiene que esperarla."""
     conn = get_sync_connection()
     redis_cli = get_sync_redis_client()
     try:
-        # La clave es el id de la tarea, que no cambia entre reintentos: si la
-        # vez anterior se llegó a guardar y falló el publish, no se guarda de nuevo
+        # La clave es el id de la tarea, que no cambia entre reintentos y es el
+        # del evento del outbox (outbox-<id>): si la vez anterior se llegó a
+        # guardar y falló el publish, o si el relay la encoló dos veces, no se
+        # guarda de nuevo
         repo.crear_notificacion(conn, supermercado_id, tipo, mensaje,
                                 clave=f"evento:{self.request.id}")
         # Se publica aunque ya estuviera guardada: si la tarea se repite es
@@ -108,10 +110,15 @@ def verificar_sucursal(supermercado_id: int):
     """Revisa una sucursal (las reglas están en servicios/vencimientos.py) y
     publica los avisos nuevos.
 
-    Lo que sí se puede perder en un reintento es la 🔔 en vivo y el mail de un
-    aviso que se guardó justo antes de que se cayera Redis: al reintentar ya
-    está guardado y no se distingue de uno de una pasada anterior. Queda en
-    el historial de la sucursal, que es lo que importa.
+    El mail no se encola acá: queda en el outbox junto con los avisos y lo
+    encola el relay del servidor (cola "mails"). Así esta tarea termina
+    enseguida, y si Redis se cae justo después del commit el mail espera en
+    la base en vez de perderse.
+
+    Lo que sí se puede perder en un reintento es la 🔔 en vivo de un aviso
+    que se guardó justo antes de que se cayera Redis: al reintentar ya está
+    guardado y no se distingue de uno de una pasada anterior. Queda en el
+    historial de la sucursal y en el mail.
     """
     conn = get_sync_connection()
     redis_cli = get_sync_redis_client()
@@ -123,11 +130,6 @@ def verificar_sucursal(supermercado_id: int):
 
         for tipo, mensaje in nuevos:
             _publicar(redis_cli, sm["id"], tipo, mensaje)
-
-        # El mail va en otra tarea (cola "mails"): esta termina enseguida y,
-        # si el servidor de correo anda lento o caído, no frena las revisiones
-        if nuevos and sm["email"]:
-            enviar_mail_alertas.delay(sm["email"], sm["nombre"], [m for _, m in nuevos])
 
         bajas = sum(1 for tipo, _ in nuevos if tipo == "lote_vencido")
         alertas = len(nuevos) - bajas
@@ -154,7 +156,8 @@ def enviar_mail_alertas(self, destinatario: str, sucursal: str, avisos: list[str
     deshacer, así que "exactamente una vez" no se puede garantizar. Lo que se
     hace es achicar ese hueco:
     - Cada mail que sale se anota en la base con el id de la tarea, que es el
-      mismo en los reintentos y cuando Redis la vuelve a entregar. Antes de
+      mismo en los reintentos, cuando Redis la vuelve a entregar y cuando el
+      relay la encola de nuevo (es el id del evento del outbox). Antes de
       mandar se revisa: si ya salió, no se repite. El hueco queda en lo que
       tarda ese INSERT después de que el SMTP aceptó el mail.
     - El Message-ID también sale del id de la tarea: si igual sale dos veces
@@ -199,12 +202,14 @@ def enviar_mail_alertas(self, destinatario: str, sucursal: str, avisos: list[str
 
 @app.task(**REINTENTOS_LARGOS)
 def limpiar_notificaciones_antiguas():
-    """Limpieza diaria: borra las notificaciones leídas viejas. Si la base no
-    está a las 3 AM, sin reintentos esperaría hasta el otro día."""
+    """Limpieza diaria: borra las notificaciones leídas viejas, y los registros
+    de mails y del outbox que ya no sirven. Si la base no está a las 3 AM, sin
+    reintentos esperaría hasta el otro día."""
     conn = get_sync_connection()
     try:
         borradas = repo.limpiar_notificaciones_antiguas(conn, NOTIFICATION_RETENTION_DAYS)
         repo.limpiar_mails_enviados(conn, NOTIFICATION_RETENTION_DAYS)
+        repo.limpiar_outbox(conn, NOTIFICATION_RETENTION_DAYS)
         logger.info(f"[limpiar_notificaciones] {borradas} notificaciones antiguas borradas")
         return {"borradas": borradas}
     finally:

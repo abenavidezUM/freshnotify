@@ -70,6 +70,23 @@ CREATE TABLE IF NOT EXISTS mails_enviados (
 );
 
 -- -----------------------------------------------------------------------------
+-- outbox: tareas de Celery que hay que encolar. Se guardan en la misma
+-- transacción que el cambio que las genera, así no puede quedar un cambio
+-- sin su aviso. El relay del servidor (src/server/outbox.py) las encola y
+-- les pone enviado_en; si Redis está caído, esperan acá.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS outbox (
+    id              BIGINT AUTO_INCREMENT PRIMARY KEY,
+    supermercado_id INT NOT NULL,
+    tarea           VARCHAR(50) NOT NULL,
+    argumentos      TEXT NOT NULL,          -- JSON
+    creado_en       DATETIME DEFAULT CURRENT_TIMESTAMP,
+    enviado_en      DATETIME DEFAULT NULL,
+    FOREIGN KEY (supermercado_id) REFERENCES supermercados(id),
+    INDEX pendientes (enviado_en, id)
+);
+
+-- -----------------------------------------------------------------------------
 -- Datos de prueba. Las fechas son relativas a CURDATE(), así siempre hay
 -- lotes por vencer sin importar el día.
 -- -----------------------------------------------------------------------------

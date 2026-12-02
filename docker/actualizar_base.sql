@@ -18,3 +18,15 @@ CREATE TABLE IF NOT EXISTS mails_enviados (
     destinatario VARCHAR(150) NOT NULL,
     enviado_en   DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Outbox: tareas de Celery pendientes de encolar
+CREATE TABLE IF NOT EXISTS outbox (
+    id              BIGINT AUTO_INCREMENT PRIMARY KEY,
+    supermercado_id INT NOT NULL,
+    tarea           VARCHAR(50) NOT NULL,
+    argumentos      TEXT NOT NULL,
+    creado_en       DATETIME DEFAULT CURRENT_TIMESTAMP,
+    enviado_en      DATETIME DEFAULT NULL,
+    FOREIGN KEY (supermercado_id) REFERENCES supermercados(id),
+    INDEX pendientes (enviado_en, id)
+);

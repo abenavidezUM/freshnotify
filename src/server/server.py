@@ -1,11 +1,12 @@
 """
 Servidor central de FreshNotify: arranca y apaga todo.
 
-Corre en un solo event loop con tres tareas:
+Corre en un solo event loop con cuatro tareas:
   1. servidor TCP para las sucursales (login + CRUD de lotes)      → clientes.py
   2. socket Unix para el monitor (administración local)            → comandos_admin.py
   3. suscripción a Redis para reenviar las notificaciones          → notificaciones.py
-Las tres comparten las sesiones activas (sesiones.py) y el pool de procesos
+  4. relay del outbox, que le pasa a Celery los avisos guardados   → outbox.py
+Las tres primeras comparten las sesiones activas (sesiones.py) y el pool de procesos
 que verifica contraseñas (src/auth).
 
 Casi todo es esperar red o base de datos, así que alcanza con asyncio.
@@ -21,6 +22,7 @@ from src.auth import PoolAutenticacion
 from src.server.sesiones import GestorSesiones
 from src.server.tareas import ColaTareas
 from src.server.notificaciones import ServicioNotificaciones
+from src.server.outbox import RelayOutbox
 from src.server.clientes import AtencionClientes
 from src.server.comandos_admin import ControladorAdmin
 
@@ -34,8 +36,9 @@ async def iniciar_servidor(host: str, puerto: int, socket_path: str):
     pool_auth = PoolAutenticacion()
     cola_tareas = ColaTareas()
     sesiones = GestorSesiones()
-    notificaciones = ServicioNotificaciones(sesiones, cola_tareas)
-    clientes = AtencionClientes(sesiones, pool_auth, notificaciones)
+    notificaciones = ServicioNotificaciones(sesiones)
+    relay = RelayOutbox(cola_tareas)
+    clientes = AtencionClientes(sesiones, pool_auth, relay)
     admin = ControladorAdmin(sesiones, pool_auth, cola_tareas)
 
     # Ctrl+C y SIGTERM (kill, docker stop) no cortan en seco: arrancan el apagado
@@ -54,6 +57,7 @@ async def iniciar_servidor(host: str, puerto: int, socket_path: str):
         tareas = [
             asyncio.create_task(notificaciones.escuchar()),
             asyncio.create_task(admin.escuchar(socket_path)),
+            asyncio.create_task(relay.correr()),
         ]
         await apagar.wait()
         logger.info("Apagando el servidor...")
@@ -74,12 +78,14 @@ async def apagado_ordenado(servidor, tareas, sesiones, cola_tareas, pool_auth):
         except TimeoutError:
             logger.warning("Quedaron conexiones sin cerrar (clientes a mitad del login)")
 
-    # Suscripción a Redis y socket del monitor (que borra su archivo al salir)
+    # Suscripción a Redis, socket del monitor (que borra su archivo al salir)
+    # y relay. Lo que el relay no llegó a encolar queda pendiente en el
+    # outbox y sale en el próximo arranque.
     for t in tareas:
         t.cancel()
     await asyncio.gather(*tareas, return_exceptions=True)
 
-    await cola_tareas.cerrar(TIEMPO_APAGADO)
+    await cola_tareas.cerrar()
     await pool_auth.cerrar(TIEMPO_APAGADO)
     logger.info("Servidor detenido.")
 

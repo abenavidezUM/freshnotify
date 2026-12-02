@@ -2,12 +2,14 @@
 Lo que hace una sucursal con sus lotes: alta, consulta, modificación y baja.
 
 Cada función recibe el supermercado_id de la sesión y devuelve un dict
-{"ok": ..., ...} listo para mandar al cliente.
+{"ok": ..., ...} listo para mandar al cliente. Las que cambian un lote
+dejan además el aviso en el outbox.
 """
 
 from datetime import date, datetime
 
-from src.infrastructure.repositories import lotes as repo
+from src.infrastructure import transaccion
+from src.infrastructure.repositories import lotes as repo, outbox
 
 CATEGORIAS_VALIDAS = {"lacteos", "carnes", "frescos", "frutas_verduras", "almacen", "congelados", "general"}
 
@@ -48,6 +50,14 @@ def _no_existe(codigo: str) -> dict:
     return _error(f"No hay ningún lote activo con código '{codigo}'.")
 
 
+async def _avisar(conn, supermercado_id: int, tipo: str, mensaje: str) -> None:
+    """El aviso del cambio queda en el outbox, en la misma transacción que el
+    cambio: o se guardan los dos o ninguno. Lo encola después el relay del
+    servidor, así que si Redis está caído el aviso no se pierde, espera."""
+    await outbox.registrar_evento(conn, supermercado_id, "notificar_evento",
+                                  [supermercado_id, tipo, mensaje])
+
+
 def _serializar(fila: dict) -> dict:
     """Fila de la BD → dict para mandar como JSON (la fecha va como texto)."""
     return {
@@ -73,8 +83,11 @@ async def crear(conn, supermercado_id: int, codigo: str, producto: str,
     except DatoInvalido as e:
         return _error(str(e))
 
-    if not await repo.insertar_lote(conn, supermercado_id, codigo, producto, categoria, cantidad, fecha):
-        return _error(f"Ya existe un lote activo o histórico con el código '{codigo}'.")
+    async with transaccion(conn):
+        if not await repo.insertar_lote(conn, supermercado_id, codigo, producto, categoria, cantidad, fecha):
+            return _error(f"Ya existe un lote activo o histórico con el código '{codigo}'.")
+        await _avisar(conn, supermercado_id, "lote_creado",
+                      f"Alta: lote {codigo} ({producto}) ingresó al inventario.")
     return {"ok": True, "mensaje": f"Lote '{codigo}' ({producto}) dado de alta."}
 
 
@@ -110,14 +123,19 @@ async def actualizar(conn, supermercado_id: int, codigo: str, producto=None,
         return _error("No se indicó ningún campo para modificar.")
 
     codigo = (codigo or "").strip()
-    if await repo.actualizar_lote(conn, supermercado_id, codigo, cambios) == 0:
-        return _no_existe(codigo)
+    async with transaccion(conn):
+        if await repo.actualizar_lote(conn, supermercado_id, codigo, cambios) == 0:
+            return _no_existe(codigo)
+        await _avisar(conn, supermercado_id, "lote_actualizado", f"Modificación: lote {codigo} actualizado.")
     return {"ok": True, "mensaje": f"Lote '{codigo}' actualizado."}
 
 
 async def eliminar(conn, supermercado_id: int, codigo: str) -> dict:
     """Baja manual: el lote queda en la tabla con motivo 'eliminado_manual'."""
     codigo = (codigo or "").strip()
-    if await repo.dar_baja_manual(conn, supermercado_id, codigo) == 0:
-        return _no_existe(codigo)
+    async with transaccion(conn):
+        if await repo.dar_baja_manual(conn, supermercado_id, codigo) == 0:
+            return _no_existe(codigo)
+        await _avisar(conn, supermercado_id, "lote_eliminado",
+                      f"Baja manual: lote {codigo} salió del inventario.")
     return {"ok": True, "mensaje": f"Lote '{codigo}' eliminado del inventario."}

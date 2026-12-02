@@ -1,9 +1,9 @@
 """
-Las dos puntas de las notificaciones del lado del servidor:
-- encolar(): después de un cambio en un lote le pide a Celery que genere
-  el aviso. El worker lo guarda en la base y lo publica en Redis.
-- escuchar(): está suscripto a ese canal de Redis y le reenvía cada aviso
-  a la sucursal, si está conectada.
+Notificaciones en vivo: el worker guarda cada aviso en la base y lo publica
+en un canal de Redis. Acá se está suscripto a ese canal y se le reenvía
+cada aviso a la sucursal, si está conectada.
+
+(Lo que dispara los avisos de los lotes es el outbox, ver outbox.py.)
 """
 
 import asyncio
@@ -13,7 +13,6 @@ import redis.exceptions
 
 from src.shared import REDIS_NOTIFICATIONS_CHANNEL, enviar_mensaje, obtener_logger
 from src.infrastructure import get_async_redis_client
-from src.workers.tasks import notificar_evento
 
 logger = obtener_logger("servidor")
 
@@ -24,13 +23,9 @@ ESPERA_MAXIMA = 30
 
 class ServicioNotificaciones:
 
-    def __init__(self, sesiones, cola_tareas):
+    def __init__(self, sesiones):
         self.sesiones = sesiones
-        self.cola_tareas = cola_tareas
         self._suscripto = False  # para saber si la conexión que se cortó venía andando
-
-    def encolar(self, supermercado_id: int, tipo: str, mensaje: str) -> None:
-        self.cola_tareas.encolar_sin_esperar(notificar_evento, supermercado_id, tipo, mensaje)
 
     async def escuchar(self):
         """Mantiene la suscripción al canal de Redis. Si se corta la conexión
