@@ -8,13 +8,8 @@ import asyncio
 from src.shared import (
     enviar_mensaje, recibir_mensaje, ErrorProtocolo, MensajeInvalido, obtener_logger, esquemas,
 )
-from src.infrastructure import (
-    get_async_connection,
-    buscar_supermercado_por_nombre,
-    obtener_resumen_supermercado,
-    crear_lote, listar_lotes, buscar_lote, actualizar_lote, eliminar_lote,
-    ver_notificaciones,
-)
+from src.infrastructure import get_async_connection
+from src.servicios import lotes, notificaciones, supermercados
 from src.server import errores
 
 logger = obtener_logger("servidor")
@@ -41,42 +36,13 @@ class AtencionClientes:
             await enviar_mensaje(writer, {"tipo": "rechazo", "mensaje": "Handshake inválido."})
             return None
 
-        nombre = mensaje["nombre"].strip()
-        password = mensaje["password"]
-        if not nombre or not password:
-            await enviar_mensaje(writer, {"tipo": "rechazo", "mensaje": "Nombre y contraseña son obligatorios."})
-            return None
-
-        resultado = await buscar_supermercado_por_nombre(conn, nombre)
-
-        if not resultado["encontrado"]:
-            logger.warning(f"Rechazo desde {direccion}: '{nombre}' no registrado")
-            await enviar_mensaje(writer, {
-                "tipo": "rechazo",
-                "mensaje": f"El supermercado '{nombre}' no está registrado. Pedí el alta al administrador.",
-            })
-            return None
-
-        if not resultado["activo"]:
-            logger.warning(f"Rechazo desde {direccion}: '{nombre}' desactivado")
-            await enviar_mensaje(writer, {"tipo": "rechazo", "mensaje": f"El supermercado '{nombre}' está desactivado."})
-            return None
-
-        if resultado["password_hash"] is None:
-            await enviar_mensaje(writer, {
-                "tipo": "rechazo",
-                "mensaje": "La sucursal no tiene credencial asignada. Pedila al administrador.",
-            })
-            return None
-
         # bcrypt corre en el pool de procesos
-        es_valido = await self.pool_auth.verificar(password, resultado["password_hash"])
-        if not es_valido:
-            logger.warning(f"Rechazo desde {direccion}: contraseña inválida para '{nombre}'")
-            await enviar_mensaje(writer, {"tipo": "rechazo", "mensaje": "Credenciales inválidas."})
-            return None
-
-        return resultado
+        datos, motivo = await supermercados.autenticar(
+            conn, mensaje["nombre"], mensaje["password"], self.pool_auth.verificar)
+        if datos is None:
+            logger.warning(f"Rechazo desde {direccion} ('{mensaje['nombre'].strip()}'): {motivo}")
+            await enviar_mensaje(writer, {"tipo": "rechazo", "mensaje": motivo})
+        return datos
 
     async def despachar_accion(self, conn, supermercado_id: int, mensaje: dict) -> dict:
         """Ejecuta la acción pedida sobre los lotes de la sucursal de la sesión.
@@ -85,7 +51,7 @@ class AtencionClientes:
         accion = mensaje.get("accion", "")
 
         if accion == "crear_lote":
-            resultado = await crear_lote(
+            resultado = await lotes.crear(
                 conn, supermercado_id,
                 mensaje.get("codigo"), mensaje.get("producto"),
                 mensaje.get("categoria"), mensaje.get("cantidad"),
@@ -99,7 +65,7 @@ class AtencionClientes:
             return resultado
 
         if accion == "actualizar_lote":
-            resultado = await actualizar_lote(
+            resultado = await lotes.actualizar(
                 conn, supermercado_id, mensaje.get("codigo"),
                 producto=mensaje.get("producto"),
                 categoria=mensaje.get("categoria"),
@@ -114,7 +80,7 @@ class AtencionClientes:
             return resultado
 
         if accion == "eliminar_lote":
-            resultado = await eliminar_lote(conn, supermercado_id, mensaje.get("codigo"))
+            resultado = await lotes.eliminar(conn, supermercado_id, mensaje.get("codigo"))
             if resultado["ok"]:
                 self.notificaciones.encolar(
                     supermercado_id, "lote_eliminado",
@@ -123,13 +89,13 @@ class AtencionClientes:
             return resultado
 
         if accion == "listar_lotes":
-            return await listar_lotes(conn, supermercado_id)
+            return await lotes.listar(conn, supermercado_id)
         if accion == "buscar_lote":
-            return await buscar_lote(conn, supermercado_id, mensaje.get("codigo"))
+            return await lotes.buscar(conn, supermercado_id, mensaje.get("codigo"))
         if accion == "ver_notificaciones":
-            return await ver_notificaciones(conn, supermercado_id, mensaje.get("solo_no_leidas", False))
+            return await notificaciones.ver(conn, supermercado_id, mensaje.get("solo_no_leidas", False))
         if accion == "resumen_estado":
-            return await obtener_resumen_supermercado(conn, supermercado_id)
+            return await supermercados.resumen(conn, supermercado_id)
 
         return {"ok": False, "mensaje": f"Acción '{accion}' no reconocida."}
 
@@ -160,7 +126,7 @@ class AtencionClientes:
             supermercado = datos
             logger.info(f"'{sm_nombre}' autenticado (id={sm_id}). Sesiones activas: {len(self.sesiones)}")
 
-            resumen = await obtener_resumen_supermercado(conn, sm_id)
+            resumen = await supermercados.resumen(conn, sm_id)
             await enviar_mensaje(writer, {**resumen, "tipo": "bienvenida", "nombre": sm_nombre})
             en_sesion = True
 

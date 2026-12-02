@@ -4,12 +4,12 @@ Qué campos lleva cada acción y de qué tipo.
 El servidor revisa cada pedido contra esto antes de ejecutarlo: si falta un
 campo, sobra uno o tiene otro tipo, contesta con un error en vez de llegar
 a la base con datos raros. Que los valores tengan sentido (fecha válida,
-cantidad positiva, categoría existente) lo siguen revisando los repositorios.
+cantidad positiva, categoría existente) lo revisan los servicios.
 """
 
 TEXTO = (str,)
 # Cantidades y umbrales: el cliente manda lo que se tipeó ("5"); el
-# repositorio lo convierte a int y revisa el rango.
+# servicio lo convierte a int y revisa el rango.
 NUMERO = (int, str)
 BOOLEANO = (bool,)
 

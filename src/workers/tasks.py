@@ -22,6 +22,7 @@ from src.shared import (
 )
 from src.infrastructure import get_sync_connection, get_sync_redis_client
 from src.infrastructure.repositories import sync_workers as repo
+from src.servicios import vencimientos
 from src.workers.celery_app import app
 
 logger = obtener_logger("worker")
@@ -104,12 +105,8 @@ def verificar_vencimientos():
 
 @app.task(**REINTENTOS_CORTOS)
 def verificar_sucursal(supermercado_id: int):
-    """Revisa una sucursal:
-    - lotes que vencen dentro de su umbral → alerta (una vez por día)
-    - lotes ya vencidos → baja automática + alerta
-    Puede correr a la vez que otra revisión de la misma sucursal (otro worker,
-    o una pasada que se forzó desde el monitor) sin repetir avisos, y por lo
-    mismo se puede reintentar entera.
+    """Revisa una sucursal (las reglas están en servicios/vencimientos.py) y
+    publica los avisos nuevos.
 
     Lo que sí se puede perder en un reintento es la 🔔 en vivo y el mail de un
     aviso que se guardó justo antes de que se cayera Redis: al reintentar ya
@@ -118,41 +115,22 @@ def verificar_sucursal(supermercado_id: int):
     """
     conn = get_sync_connection()
     redis_cli = get_sync_redis_client()
-    alertas, bajas = 0, 0
-    nuevos = []  # avisos de esta pasada, para el mail
     try:
-        sm = repo.supermercado_activo(conn, supermercado_id)
-        if sm is None:
+        revision = vencimientos.revisar_sucursal(conn, supermercado_id)
+        if revision is None:
             return {"alertas": 0, "bajas_automaticas": 0}
+        sm, nuevos = revision
 
-        for lote in repo.lotes_por_vencer(conn, sm["id"], sm["umbral_dias"]):
-            dias = int(lote["dias_restantes"])
-            cuando = "HOY" if dias == 0 else f"en {dias} día(s)"
-            mensaje = (
-                f"⚠ El lote {lote['codigo']} ({lote['producto']}, "
-                f"{lote['cantidad']} u.) vence {cuando}."
-            )
-            if repo.crear_notificacion(conn, sm["id"], "vencimiento_proximo", mensaje,
-                                       clave=f"proximo:{lote['codigo']}", diaria=True):
-                _publicar(redis_cli, sm["id"], "vencimiento_proximo", mensaje)
-                alertas += 1
-                nuevos.append(mensaje)
-
-        for lote in repo.lotes_vencidos(conn, sm["id"]):
-            mensaje = (
-                f"✗ El lote {lote['codigo']} ({lote['producto']}, {lote['cantidad']} u.) "
-                f"VENCIÓ y fue dado de baja automáticamente. Retirar de góndola."
-            )
-            if repo.dar_baja_vencido(conn, sm["id"], lote["id"], mensaje):
-                _publicar(redis_cli, sm["id"], "lote_vencido", mensaje)
-                bajas += 1
-                nuevos.append(mensaje)
+        for tipo, mensaje in nuevos:
+            _publicar(redis_cli, sm["id"], tipo, mensaje)
 
         # El mail va en otra tarea (cola "mails"): esta termina enseguida y,
         # si el servidor de correo anda lento o caído, no frena las revisiones
         if nuevos and sm["email"]:
-            enviar_mail_alertas.delay(sm["email"], sm["nombre"], nuevos)
+            enviar_mail_alertas.delay(sm["email"], sm["nombre"], [m for _, m in nuevos])
 
+        bajas = sum(1 for tipo, _ in nuevos if tipo == "lote_vencido")
+        alertas = len(nuevos) - bajas
         logger.info(f"[verificar_sucursal] {sm['nombre']}: {alertas} alertas nuevas, "
                     f"{bajas} bajas automáticas")
         return {"alertas": alertas, "bajas_automaticas": bajas}

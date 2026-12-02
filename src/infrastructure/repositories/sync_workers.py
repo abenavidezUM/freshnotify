@@ -1,7 +1,8 @@
 """
 Consultas de los workers de Celery: vencimientos, bajas automáticas,
 notificaciones y limpieza. Son sincrónicas (PyMySQL) porque los workers
-no tienen event loop.
+no tienen event loop. Las reglas de la revisión (qué se avisa, qué va en
+una misma transacción) están en src/servicios/vencimientos.py.
 """
 
 import pymysql.cursors
@@ -49,52 +50,30 @@ def lotes_vencidos(conn, supermercado_id: int) -> list[dict]:
             """
             SELECT id, codigo, producto, cantidad FROM lotes
             WHERE supermercado_id = %s AND activo = TRUE AND fecha_vencimiento < CURDATE()
+            ORDER BY id
             """,
             (supermercado_id,),
         )
         return list(cur.fetchall())
 
 
-def dar_baja_vencido(conn, supermercado_id: int, lote_id: int, mensaje: str) -> bool:
-    """Da de baja el lote y guarda el aviso, las dos cosas o ninguna.
-    Devuelve False si el lote ya no estaba activo.
+def dar_baja_vencido(conn, lote_id: int) -> bool:
+    """False si el lote ya no estaba activo.
 
-    El "AND activo = TRUE" del UPDATE es para cuando dos workers revisan la
-    misma sucursal a la vez: los dos ven el lote en el SELECT, pero solo a uno
-    le cambia la fila (rowcount 1) y el otro no avisa dos veces. Lo mismo si
-    la sucursal lo eliminó justo antes.
-
-    Va en una transacción por los reintentos: si la base se cae entre la baja
-    y el aviso, sin transacción quedaría el lote dado de baja y sin aviso, y
-    al reintentar ya no estaría activo, así que nadie avisaría nunca.
+    El "AND activo = TRUE" es para cuando dos workers revisan la misma
+    sucursal a la vez: los dos ven el lote en el SELECT, pero solo a uno le
+    cambia la fila (rowcount 1) y el otro no avisa dos veces. Lo mismo si la
+    sucursal lo eliminó justo antes.
     """
-    conn.begin()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE lotes SET activo = FALSE, motivo_baja = 'vencido_automatico'
-                WHERE id = %s AND activo = TRUE
-                """,
-                (lote_id,),
-            )
-            if cur.rowcount != 1:
-                conn.rollback()
-                return False
-            cur.execute(
-                "INSERT INTO notificaciones (supermercado_id, tipo, mensaje) VALUES (%s, 'lote_vencido', %s)",
-                (supermercado_id, mensaje),
-            )
-        conn.commit()
-        return True
-    except BaseException:
-        # Si la conexión se cortó el rollback también falla, pero da igual:
-        # MariaDB descarta sola la transacción que quedó sin commit
-        try:
-            conn.rollback()
-        except pymysql.err.Error:
-            pass
-        raise
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE lotes SET activo = FALSE, motivo_baja = 'vencido_automatico'
+            WHERE id = %s AND activo = TRUE
+            """,
+            (lote_id,),
+        )
+        return cur.rowcount == 1
 
 
 def crear_notificacion(conn, supermercado_id: int, tipo: str, mensaje: str,

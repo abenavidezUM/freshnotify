@@ -27,7 +27,7 @@ MENSAJES = {
 
 # Los de "no hay base": no se puede conectar, se cortó la conexión, la
 # conexión ya estaba cerrada. Los IntegrityError (código repetido, etc.) no
-# entran acá: los manejan los repositorios y contestan algo concreto.
+# entran acá: los manejan los servicios y contestan algo concreto.
 ERRORES_BASE = (pymysql.err.OperationalError, pymysql.err.InterfaceError)
 
 # El pool de procesos se rompe si se muere uno de sus procesos

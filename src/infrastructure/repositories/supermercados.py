@@ -1,15 +1,16 @@
 """
-Consultas sobre la tabla supermercados: las que usa el servidor al conectar
-una sucursal y las del monitor (alta, listado, activar/desactivar, estadísticas).
+Tabla supermercados: lo que usa el servidor al conectar una sucursal y lo
+del monitor (alta, listado, activar/desactivar, estadísticas). Las reglas
+(umbral válido, contraseña, mensajes) están en src/servicios/supermercados.py.
 """
 
 import aiomysql
 import pymysql.err
 
 
-async def buscar_supermercado_por_nombre(conn, nombre: str) -> dict:
-    """Busca la sucursal por nombre (sin importar mayúsculas). Trae también
-    el password_hash para verificarlo en el pool de login."""
+async def buscar_por_nombre(conn, nombre: str) -> dict | None:
+    """Sin importar mayúsculas. Trae también el password_hash para verificarlo
+    en el pool de login."""
     async with conn.cursor(aiomysql.DictCursor) as cur:
         await cur.execute(
             """
@@ -19,24 +20,11 @@ async def buscar_supermercado_por_nombre(conn, nombre: str) -> dict:
             """,
             (nombre,),
         )
-        fila = await cur.fetchone()
-
-    if fila is None:
-        return {"encontrado": False}
-
-    return {
-        "encontrado": True,
-        "supermercado_id": fila["id"],
-        "nombre": fila["nombre"],
-        "password_hash": fila["password_hash"],
-        "activo": bool(fila["activo"]),
-        "umbral_dias": fila["umbral_dias"],
-    }
+        return await cur.fetchone()
 
 
-async def obtener_resumen_supermercado(conn, supermercado_id: int) -> dict:
-    """Lo que se le muestra a la sucursal al conectarse: lotes activos,
-    por vencer, vencidos y notificaciones sin leer."""
+async def resumen(conn, supermercado_id: int) -> dict:
+    """Lotes activos, por vencer, vencidos y notificaciones sin leer."""
     async with conn.cursor(aiomysql.DictCursor) as cur:
         await cur.execute(
             """
@@ -54,43 +42,18 @@ async def obtener_resumen_supermercado(conn, supermercado_id: int) -> dict:
             """,
             (supermercado_id,),
         )
-        resumen = await cur.fetchone()
+        fila = await cur.fetchone()
 
         await cur.execute(
             "SELECT COUNT(*) AS n FROM notificaciones WHERE supermercado_id = %s AND leida = FALSE",
             (supermercado_id,),
         )
-        pendientes = await cur.fetchone()
-
-    return {
-        "tipo": "resumen_estado",
-        "ok": True,
-        "umbral_dias": resumen["umbral_dias"],
-        "total_lotes": int(resumen["total_lotes"]),
-        "por_vencer": int(resumen["por_vencer"]),
-        "vencidos": int(resumen["vencidos"]),
-        "notificaciones_no_leidas": int(pendientes["n"]),
-    }
+        fila["notificaciones_no_leidas"] = (await cur.fetchone())["n"]
+    return fila
 
 
-# --- Operaciones del monitor ---
-
-async def crear_supermercado(conn, nombre: str, password_hash: str, umbral_dias: int = 7,
-                             email: str | None = None) -> dict:
-    nombre = (nombre or "").strip()
-    if not nombre:
-        return {"ok": False, "mensaje": "El nombre es obligatorio."}
-    try:
-        umbral_dias = int(umbral_dias)
-        if not 1 <= umbral_dias <= 60:
-            raise ValueError
-    except (ValueError, TypeError):
-        return {"ok": False, "mensaje": "El umbral debe ser un entero entre 1 y 60 días."}
-
-    email = (email or "").strip() or None
-    if email is not None and "@" not in email:
-        return {"ok": False, "mensaje": "El mail no parece válido."}
-
+async def insertar(conn, nombre: str, password_hash: str, umbral_dias: int, email: str | None) -> bool:
+    """False si ya hay uno con ese nombre."""
     try:
         async with conn.cursor() as cur:
             await cur.execute(
@@ -98,13 +61,14 @@ async def crear_supermercado(conn, nombre: str, password_hash: str, umbral_dias:
                 "VALUES (%s, %s, %s, %s)",
                 (nombre, password_hash, umbral_dias, email),
             )
-    except pymysql.err.IntegrityError:
-        return {"ok": False, "mensaje": f"Ya existe un supermercado llamado '{nombre}'."}
+    except pymysql.err.IntegrityError as e:
+        if e.args[0] == 1062:  # clave duplicada
+            return False
+        raise
+    return True
 
-    return {"ok": True, "mensaje": f"Supermercado '{nombre}' registrado (umbral: {umbral_dias} días)."}
 
-
-async def listar_supermercados(conn) -> dict:
+async def listar(conn) -> list[dict]:
     async with conn.cursor(aiomysql.DictCursor) as cur:
         await cur.execute(
             """
@@ -116,39 +80,20 @@ async def listar_supermercados(conn) -> dict:
             ORDER BY s.nombre
             """
         )
-        filas = await cur.fetchall()
-
-    return {
-        "ok": True,
-        "supermercados": [
-            {
-                "nombre": f["nombre"],
-                "umbral_dias": f["umbral_dias"],
-                "activo": bool(f["activo"]),
-                "email": f["email"],
-                "lotes_activos": int(f["lotes_activos"]),
-            }
-            for f in filas
-        ],
-    }
+        return list(await cur.fetchall())
 
 
-async def cambiar_activo_supermercado(conn, nombre: str, activo: bool) -> dict:
+async def cambiar_activo(conn, nombre: str, activo: bool) -> int:
+    """Devuelve cuántas filas cambió (0: no existe o ya estaba así)."""
     async with conn.cursor() as cur:
         await cur.execute(
             "UPDATE supermercados SET activo = %s WHERE LOWER(nombre) = LOWER(%s)",
-            (activo, (nombre or "").strip()),
+            (activo, nombre),
         )
-        modificadas = cur.rowcount
-
-    if modificadas == 0:
-        return {"ok": False, "mensaje": f"No existe el supermercado '{nombre}' (o ya estaba así)."}
-    estado = "activado" if activo else "desactivado"
-    return {"ok": True, "mensaje": f"Supermercado '{nombre}' {estado}."}
+        return cur.rowcount
 
 
-async def obtener_estadisticas_globales(conn) -> dict:
-    """Totales generales para el monitor."""
+async def estadisticas(conn) -> dict:
     async with conn.cursor(aiomysql.DictCursor) as cur:
         await cur.execute(
             """
@@ -162,6 +107,4 @@ async def obtener_estadisticas_globales(conn) -> dict:
                 (SELECT COUNT(*) FROM notificaciones WHERE leida = FALSE)     AS notificaciones_sin_leer
             """
         )
-        fila = await cur.fetchone()
-
-    return {"ok": True, "estadisticas": {k: int(v) for k, v in fila.items()}}
+        return await cur.fetchone()

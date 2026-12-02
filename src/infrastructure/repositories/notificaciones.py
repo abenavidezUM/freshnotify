@@ -1,12 +1,11 @@
-"""Historial de notificaciones de cada sucursal."""
+"""Tabla notificaciones, del lado del servidor: el historial de cada sucursal."""
 
 import aiomysql
 
 
-async def ver_notificaciones(conn, supermercado_id: int, solo_no_leidas: bool = False) -> dict:
-    """Devuelve las últimas 50 (más nuevas primero) y las marca como leídas."""
+async def ultimas(conn, supermercado_id: int, solo_no_leidas: bool, limite: int) -> list[dict]:
+    """Las más nuevas primero."""
     filtro = "AND leida = FALSE" if solo_no_leidas else ""
-
     async with conn.cursor(aiomysql.DictCursor) as cur:
         await cur.execute(
             f"""
@@ -14,29 +13,16 @@ async def ver_notificaciones(conn, supermercado_id: int, solo_no_leidas: bool = 
             FROM notificaciones
             WHERE supermercado_id = %s {filtro}
             ORDER BY creado_en DESC
-            LIMIT 50
+            LIMIT %s
             """,
-            (supermercado_id,),
+            (supermercado_id, limite),
         )
-        filas = await cur.fetchall()
+        return list(await cur.fetchall())
 
-        if filas:
-            ids = [f["id"] for f in filas]
-            marcadores = ", ".join(["%s"] * len(ids))
-            await cur.execute(
-                f"UPDATE notificaciones SET leida = TRUE WHERE id IN ({marcadores})",
-                ids,
-            )
 
-    return {
-        "ok": True,
-        "notificaciones": [
-            {
-                "tipo": f["tipo"],
-                "mensaje": f["mensaje"],
-                "leida": bool(f["leida"]),
-                "fecha": f["creado_en"].strftime("%Y-%m-%d %H:%M"),
-            }
-            for f in filas
-        ],
-    }
+async def marcar_leidas(conn, ids: list[int]) -> None:
+    if not ids:
+        return
+    marcadores = ", ".join(["%s"] * len(ids))
+    async with conn.cursor() as cur:
+        await cur.execute(f"UPDATE notificaciones SET leida = TRUE WHERE id IN ({marcadores})", ids)

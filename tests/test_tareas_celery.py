@@ -11,6 +11,7 @@ import redis.exceptions
 
 from src.infrastructure import get_sync_connection, get_sync_redis_client
 from src.infrastructure.repositories import sync_workers as repo
+from src.servicios import vencimientos
 from src.workers import tasks
 from tests.conftest import borrar_sucursal
 
@@ -99,8 +100,8 @@ def test_baja_y_aviso_van_juntos(sql, sucursal):
     cursor_real = conn.cursor
 
     class CursorQueFallaEnElInsert:
-        def __init__(self):
-            self.c = cursor_real()
+        def __init__(self, *args):
+            self.c = cursor_real(*args)
 
         def __enter__(self):
             return self
@@ -108,9 +109,8 @@ def test_baja_y_aviso_van_juntos(sql, sucursal):
         def __exit__(self, *exc):
             self.c.close()
 
-        @property
-        def rowcount(self):
-            return self.c.rowcount
+        def __getattr__(self, nombre):  # rowcount, fetchall, etc.
+            return getattr(self.c, nombre)
 
         def execute(self, consulta, args=None):
             if consulta.lstrip().startswith("INSERT"):
@@ -119,7 +119,7 @@ def test_baja_y_aviso_van_juntos(sql, sucursal):
 
     conn.cursor = CursorQueFallaEnElInsert
     with pytest.raises(pymysql.err.OperationalError):
-        repo.dar_baja_vencido(conn, sucursal, lote_id, "VENCIÓ")
+        vencimientos.revisar_sucursal(conn, sucursal)
     conn.close()
     assert sql("SELECT activo FROM lotes WHERE id = %s", (lote_id,))[0][0] == 1
 

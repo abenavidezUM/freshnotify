@@ -5,7 +5,12 @@ Conexiones a MariaDB.
   base no frena el event loop.
 - get_sync_connection(): para los workers de Celery (PyMySQL), que no
   tienen event loop.
+
+Las dos tienen autocommit. Lo que tiene que quedar todo o nada va dentro de
+transaccion() / transaccion_sync(), que abren la transacción a mano.
 """
+
+from contextlib import asynccontextmanager, contextmanager
 
 import aiomysql
 import pymysql
@@ -35,3 +40,35 @@ def get_sync_connection():
         database=DB_NAME,
         autocommit=True,
     )
+
+
+# Si la conexión se cortó, el rollback también falla, pero da igual: MariaDB
+# descarta sola la transacción que quedó sin commit. Se ignora ese error para
+# que suba el original.
+
+@asynccontextmanager
+async def transaccion(conn):
+    await conn.begin()
+    try:
+        yield
+    except BaseException:
+        try:
+            await conn.rollback()
+        except (pymysql.err.Error, OSError):
+            pass
+        raise
+    await conn.commit()
+
+
+@contextmanager
+def transaccion_sync(conn):
+    conn.begin()
+    try:
+        yield
+    except BaseException:
+        try:
+            conn.rollback()
+        except (pymysql.err.Error, OSError):
+            pass
+        raise
+    conn.commit()

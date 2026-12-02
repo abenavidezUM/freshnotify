@@ -11,12 +11,8 @@ import os
 from src.shared import (
     enviar_mensaje, recibir_mensaje, ErrorProtocolo, MensajeInvalido, obtener_logger, esquemas,
 )
-from src.infrastructure import (
-    get_async_connection,
-    buscar_supermercado_por_nombre,
-    crear_supermercado, listar_supermercados,
-    cambiar_activo_supermercado, obtener_estadisticas_globales,
-)
+from src.infrastructure import get_async_connection
+from src.servicios import supermercados
 from src.server import errores
 from src.workers.tasks import verificar_vencimientos, limpiar_notificaciones_antiguas
 
@@ -35,27 +31,23 @@ class ControladorAdmin:
         accion = comando.get("accion", "")
 
         if accion == "registrar_supermercado":
-            password = comando.get("password") or ""
-            if len(password) < 4:
-                return {"ok": False, "mensaje": "La contraseña debe tener al menos 4 caracteres."}
             # generar el hash también va al pool
-            password_hash = await self.pool_auth.hashear(password)
-            return await crear_supermercado(conn, comando.get("nombre"), password_hash,
-                                            comando.get("umbral_dias", 7), comando.get("email"))
+            return await supermercados.registrar(
+                conn, comando.get("nombre"), comando.get("password"),
+                comando.get("umbral_dias", 7), comando.get("email"), self.pool_auth.hashear)
 
         if accion == "listar_supermercados":
-            return await listar_supermercados(conn)
+            return await supermercados.listar(conn)
 
         if accion == "activar_supermercado":
-            return await cambiar_activo_supermercado(conn, comando.get("nombre"), True)
+            return await supermercados.cambiar_activo(conn, comando.get("nombre"), True)
 
         if accion == "desactivar_supermercado":
             nombre = comando.get("nombre")
-            resultado = await cambiar_activo_supermercado(conn, nombre, False)
+            resultado = await supermercados.cambiar_activo(conn, nombre, False)
             # Si está conectada en este momento, se le avisa y se la desconecta
             if resultado["ok"]:
-                datos = await buscar_supermercado_por_nombre(conn, nombre)
-                sesion = self.sesiones.obtener(datos.get("supermercado_id"))
+                sesion = self.sesiones.obtener(await supermercados.id_por_nombre(conn, nombre))
                 if sesion is not None:
                     try:
                         await enviar_mensaje(sesion["writer"], {
@@ -68,7 +60,7 @@ class ControladorAdmin:
             return resultado
 
         if accion == "estadisticas":
-            return await obtener_estadisticas_globales(conn)
+            return await supermercados.estadisticas(conn)
 
         if accion == "status":
             # Esto vive en memoria del servidor, no está en la BD
