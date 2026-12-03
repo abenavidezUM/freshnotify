@@ -13,6 +13,9 @@ La idea de FreshNotify es que cada sucursal cargue sus lotes y que el sistema re
 vencimientos solo, avisando en el momento cuando un lote está por vencer (cada sucursal elige
 con cuántos días de anticipación).
 
+La propuesta conceptual (actores, entidades y sus funcionalidades, modelo de datos y flujos
+principales) está en [`doc/propuesta.md`](doc/propuesta.md).
+
 ## Arquitectura
 
 - **Servidor central** (AsyncIO): acepta múltiples supermercados concurrentes por TCP, despacha
@@ -25,7 +28,11 @@ con cuántos días de anticipación).
   **Beat** lanza la revisión cada 30 s y la limpieza diaria.
 - **Pool de autenticación** (`ProcessPoolExecutor`): verifica hashes bcrypt (CPU-bound) en
   procesos aparte, con semáforo de admisión y contadores en memoria compartida.
-- **MariaDB**: persistencia relacional (supermercados → lotes → notificaciones).
+- **Servicios** (`src/servicios`): las reglas del negocio (validaciones, qué se avisa, qué va en
+  una transacción). Los usan el servidor y los workers; los repositorios solo tienen SQL.
+- **Outbox transaccional**: cada cambio guarda su aviso en la tabla `outbox` en la misma
+  transacción, y un relay del servidor lo pasa a Celery. Si Redis está caído, el aviso espera.
+- **MariaDB**: persistencia relacional (supermercados → lotes → notificaciones, y el outbox).
 - **SMTP**: en desarrollo, Mailpit (no envía nada afuera) detrás de Toxiproxy, que le agrega la
   latencia de un proveedor real.
 
@@ -88,6 +95,8 @@ flowchart LR
             CL[clientes.py<br/>login + CRUD]
             SE[sesiones.py]
             AD[comandos_admin.py<br/>UDS]
+            SV[[servicios<br/>reglas del negocio]]
+            OB[outbox.py<br/>relay]
             NO[notificaciones.py<br/>pub/sub con reconexión]
             CT[tareas.py<br/>encola sin frenar el loop]
         end
@@ -107,7 +116,7 @@ flowchart LR
             TP[Toxiproxy<br/>+150 ms por respuesta]
             MP[Mailpit<br/>SMTP de desarrollo]
         end
-        DB[(MariaDB)]
+        DB[(MariaDB<br/>datos + outbox)]
     end
 
     A & B & N -- "TCP :8888" --> CL
@@ -115,15 +124,17 @@ flowchart LR
     CL --> SE
     NO --> SE
     CL -- run_in_executor --> P
-    CL -- CRUD lotes --> DB
-    CL --> CT
-    AD --> CT
-    CT --> QN
+    CL & AD --> SV
+    SV -- "cambio + aviso<br/>en una transacción" --> DB
+    CL -- despierta --> OB
+    OB -- pendientes --> DB
+    OB --> CT
+    AD -- forzar tarea --> CT
+    CT --> QN & QM
     BT --> QN
     QN --> WN
-    WN -- guarda notif. · bajas --> DB
+    WN -- "notif. · bajas · mail al outbox" --> DB
     WN -- publica --> PS
-    WN -- un mail por sucursal --> QM
     PS --> NO
     QM --> WM1 & WM2
     WM1 & WM2 -- SMTP --> TP --> MP
@@ -150,8 +161,14 @@ flowchart LR
 - **Reintentos** ante MariaDB o Redis caídos (backoff exponencial con jitter, distinto según
   la tarea) y ante el SMTP caído en los mails.
 - **El servidor se separó en módulos** (antes `server.py` hacía todo): sesiones, atención de
-  clientes, notificaciones, comandos del monitor y cola de tareas. `server.py` solo arma las
-  piezas y maneja el arranque y el apagado.
+  clientes, notificaciones, comandos del monitor, cola de tareas y relay del outbox.
+  `server.py` solo arma las piezas y maneja el arranque y el apagado.
+- **Capa de servicios.** Los repositorios validaban datos y armaban los mensajes para el
+  usuario. Ahora tienen solo SQL, y las reglas están en `src/servicios`, que usan tanto el
+  servidor como los workers (ver [Decisiones de diseño](#decisiones-de-diseño)).
+- **Outbox transaccional.** Antes el lote se confirmaba en MariaDB y recién después se encolaba
+  el aviso en Redis: con Redis caído, el aviso se perdía. Ahora el aviso se guarda con el cambio
+  y sale cuando Redis está (ver [Decisiones de diseño](#decisiones-de-diseño)).
 - **Más robusto:** protocolo con tiempo máximo y esquema por acción, errores con código
   (`protocolo`, `base_datos`, `autenticacion`, `interno`), reconexión a Redis, apagado ordenado
   con SIGINT/SIGTERM y encolado que no frena el event loop si Redis no contesta. El thread que
@@ -176,7 +193,8 @@ contenedor.
 | SMTP cortado 12 s / 60 s | llegan 10 de 10 en los dos casos |
 | MariaDB apagada mientras el worker procesa un aviso | reintenta (2, 4, 7 s…) y lo guarda una vez cuando vuelve |
 | Redis apagado con el servidor andando | las sucursales siguen recibiendo respuesta (3 ms) y la 🔔 vuelve sola cuando vuelve Redis |
-| SIGTERM al servidor con Redis que no contesta y 3 avisos en la fila | termina en 6 s con código 0, y los avisos que no salieron quedan en el log (antes seguía vivo más de 60 s) |
+| Alta de un lote con Redis que no contesta | la sucursal recibe la respuesta enseguida; el aviso queda en el outbox y llega una vez cuando Redis vuelve |
+| SIGTERM al servidor con Redis que no contesta y un aviso pendiente | termina en 6 s (antes seguía vivo más de 60 s); el aviso queda en el outbox y sale al volver a arrancar, sin duplicarse |
 
 ## Protocolo
 
@@ -227,6 +245,24 @@ Cada mensaje es un JSON precedido por 4 bytes con su largo (big-endian), hasta 1
   puede pasar después o no lo dispara ningún cliente (avisos, revisión de vencimientos, mails,
   limpieza) va por Celery. El servidor y los workers nunca se hablan: si los workers se caen, el
   CRUD sigue andando y las tareas esperan en la cola.
+- **Capas: transporte, servicios e infraestructura.** El servidor solo sabe de sockets,
+  sesiones y protocolo; los servicios deciden qué es un dato válido, qué se le contesta al
+  usuario, qué se avisa y qué tiene que quedar en una misma transacción; los repositorios solo
+  tienen SQL. Así la misma regla (por ejemplo, cuándo un lote genera una alerta) no queda
+  repartida entre el servidor, los workers y las consultas.
+- **Outbox transaccional para no perder avisos.** Guardar el lote en MariaDB y encolar su aviso
+  en Redis son dos sistemas sin una transacción común: si el lote se confirmaba y Redis no
+  respondía, el aviso se perdía. Ahora el servicio guarda el cambio y el evento en la tabla
+  `outbox` en una misma transacción, y una corrutina del servidor (el relay) los encola en orden.
+  El servidor la despierta después de cada cambio, y además revisa la tabla cada 5 s para tomar
+  lo que dejan los workers y reintentar lo que no salió. Si Redis está caído, los eventos
+  esperan; si el servidor se apaga, salen en el próximo arranque. Lo mismo pasa con los mails:
+  la revisión de una sucursal guarda alertas, bajas y el evento del mail en una transacción. La
+  entrega es *al menos una vez* (un evento se puede encolar y no llegar a marcarse), así que la
+  tarea lleva el id del evento (`outbox-<id>`): `notificar_evento` no guarda dos avisos con la
+  misma clave y `enviar_mail_alertas` no repite un mail ya anotado. El relay no usa
+  `SELECT … FOR UPDATE`: hay uno solo (el servidor no se replica, porque las sesiones viven en
+  su memoria) y los duplicados ya se descartan en los workers.
 - **Primero se guarda el aviso, después se publica.** Pub/sub no guarda mensajes: si la sucursal
   no está conectada se pierde la 🔔, pero no el aviso, que queda en su historial. Por eso alcanza
   con pub/sub y no hace falta una cola por sucursal.
@@ -240,20 +276,19 @@ Cada mensaje es un JSON precedido por 4 bytes con su largo (big-endian), hasta 1
   después de mandar y no antes: al revés, un worker que muere en el medio perdería el mail, y
   para una alerta de vencimiento es preferible un duplicado a una pérdida.
 - **Encolar desde un thread, con timeouts propios.** `.delay()` es bloqueante y con Redis caído
-  tarda segundos. Se encola desde un único thread (mantiene el orden de los avisos), con
-  `ignore_result=True` (sin eso Celery se suscribe al *result backend* y tardaba ~19 s en
-  fallar). El límite de tiempo está en la conexión del thread (timeouts de socket de 2 s, un
-  reintento) y no en la espera: un thread no se puede cortar desde afuera, y Python lo espera
-  antes de terminar el proceso. Con un `wait_for` en la espera, si Redis dejaba de contestar el
-  servidor seguía vivo después de apagarse, y el aviso que figuraba como fallido salía igual
-  cuando Redis volvía. Al apagar, `cerrar()` espera hasta 5 s a que salgan los avisos de la fila,
-  descarta los que no empezaron (cada uno queda en el log) y espera al thread. Un timeout no dice
-  si Redis recibió el pedido: es la misma falta de atomicidad que en los mails, y como
-  `notificar_evento` es idempotente, un aviso que llega dos veces no se duplica.
+  tarda segundos. Se encola desde un único thread, con `ignore_result=True` (sin eso Celery se
+  suscribe al *result backend* y tardaba ~19 s en fallar). El límite de tiempo está en la
+  conexión del thread (timeouts de socket de 2 s, un reintento) y no en la espera: un thread no
+  se puede cortar desde afuera, y Python lo espera antes de terminar el proceso. Con un
+  `wait_for` en la espera, si Redis dejaba de contestar el servidor seguía vivo después de
+  apagarse, y el aviso que figuraba como fallido salía igual cuando Redis volvía. Al apagar,
+  `cerrar()` descarta lo que no empezó y espera al envío en curso; lo que venía del outbox sigue
+  pendiente ahí. Un timeout no dice si Redis recibió el pedido, y por eso las tareas son
+  idempotentes por id.
 - **Apagado ordenado.** SIGINT y SIGTERM disparan el apagado de afuera hacia adentro: se deja de
-  aceptar conexiones, se avisa a cada sucursal, se cierran la suscripción a Redis y el socket del
-  monitor, y al final la cola de encolado y el pool de procesos. Cada paso tiene un tiempo
-  máximo, y Compose da 30 s (`stop_grace_period`) antes de un SIGKILL.
+  aceptar conexiones, se avisa a cada sucursal, se cierran la suscripción a Redis, el socket del
+  monitor y el relay del outbox, y al final la cola de encolado y el pool de procesos. Cada paso
+  tiene un tiempo máximo, y Compose da 30 s (`stop_grace_period`) antes de un SIGKILL.
 - **MariaDB y Redis.** Los datos son relacionales y la idempotencia se apoya en `UNIQUE` y
   transacciones. Redis cumple dos roles con un solo servicio: broker de Celery y canal pub/sub.
 
@@ -313,13 +348,15 @@ pytest -m "not integracion" # solo los que no necesitan nada levantado
 ```
 
 - **Unitarios:** framing y sus errores (mensajes pegados, JSON roto, mensaje a medias, largo
-  máximo), esquemas por acción, sesiones y la cola de encolado (que no frene el event loop,
+  máximo), esquemas por acción, sesiones, la cola de encolado (que no frene el event loop,
   que respete el orden, que use timeouts y que al cerrar espere al thread y descarte lo que no
-  salió).
+  salió) y el relay del outbox (orden, id de la tarea, eventos que esperan si Redis no
+  responde, que se despierte sin esperar al intervalo).
 - **Integración** (con el compose levantado; si MariaDB o Redis no están, se saltean): las
   tareas de Celery contra la base real (reintento sin duplicar avisos, una alerta por día, baja
-  y aviso en la misma transacción) y el servidor real levantado en el puerto 8899: login,
-  sesión única, errores de protocolo, notificación en vivo y apagado con SIGTERM.
+  y aviso en la misma transacción), el outbox (el cambio y su aviso se guardan juntos o no se
+  guarda ninguno, también en la revisión con su mail) y el servidor real levantado en el puerto
+  8899: login, sesión única, errores de protocolo, notificación en vivo y apagado con SIGTERM.
 
 ## Estructura
 
@@ -329,15 +366,18 @@ src/
 │   ├── server.py          arranque y apagado: arma las piezas y maneja las señales
 │   ├── clientes.py        login y pedidos de cada sucursal
 │   ├── sesiones.py        sesiones activas (una por sucursal)
-│   ├── notificaciones.py  encola los avisos y reenvía los que llegan por Redis
+│   ├── notificaciones.py  reenvía los avisos que llegan por Redis
+│   ├── outbox.py          relay: pasa a Celery los eventos del outbox
 │   ├── comandos_admin.py  comandos del monitor por el socket Unix
 │   ├── tareas.py          encola en Celery sin frenar el event loop
 │   └── errores.py         códigos de error y respuestas
+├── servicios/       reglas del negocio: lotes, sucursales, notificaciones, vencimientos
 ├── client/          cliente CLI (menú + escucha de notificaciones push)
 ├── monitor/         monitor administrativo (UDS, request-response)
 ├── auth/            pool de autenticación: procesos, semáforo, memoria compartida
 ├── workers/         Celery: tareas, colas y simulación de carga
 ├── shared/          config, protocolo (framing), esquemas por acción, logger
-└── infrastructure/  conexiones a MariaDB/Redis + repositorios por entidad
+└── infrastructure/  conexiones a MariaDB/Redis, transacciones y repositorios (solo SQL)
+doc/                 propuesta conceptual: entidades, funcionalidades y diagramas
 tests/               pytest: unitarios + integración (marcador "integracion")
 ```
